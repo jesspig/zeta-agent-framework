@@ -2,7 +2,7 @@
 
 **Agent 框架**：Agent 框架层：主循环、收件箱、决策回流、会话面与上下文压缩机制，以及工具三段流水线框架（发现、校验、执行）与贡献注册面。
 
-> 状态：初始化阶段，尚无可构建发布物。本仓为独立仓库，由主仓在验收后以 Git submodule 钉版引入组装；执行计划与任务分解以本仓任务文档维护。
+> 状态：框架面已实现并可独立构建测试（见下方能力口径）。本仓为独立仓库，由主仓在验收后以 Git submodule 钉版引入组装。
 
 ## 功能
 
@@ -26,7 +26,7 @@ target_link_libraries(your_target PRIVATE zeta_agent_framework)
 
 ## 构建与测试
 
-CMake presets 由 bootstrap 任务建立；目标命令如下，建成后以 preset 为准：
+CMake presets（Ninja + clang++）：`dev`（调试）、`release`（发布优化）、`asan`（ASan+UBSan）。等价通用命令如下：
 
 ```bash
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug
@@ -34,8 +34,28 @@ cmake --build build
 ctest --test-dir build --output-on-failure
 ```
 
+预设方式：
+
+```bash
+cmake --preset dev
+cmake --build --preset dev
+ctest --test-dir build/dev --output-on-failure
+```
+
 - 跑单个测试：`ctest --test-dir build -R <pattern>`
 - 质量门：测试计数棘轮（只增不减、零未登记跳过）、ASan/UBSan 构建常绿。
+
+## 能力口径
+
+| 能力 | 状态 | 说明 |
+| --- | --- | --- |
+| 主循环与收件箱（FIFO、背压、取消检查点） | 已实现 | 替身模型多轮与取消用例覆盖 |
+| 决策回流与事件订阅 | 已实现 | 批准/拒绝/改参的回流记录与事件顺序可核 |
+| 会话创建、快照恢复与文档存储持久化 | 已实现 | 中断后恢复的转录与未中断参照一致 |
+| 上下文压缩机制（阈值与摘要策略由应用注入） | 已实现 | 固定条目与最近条目保留，摘要替代已丢弃前缀 |
+| 工具发现/校验/执行/结果规范化管线 | 已实现 | 替身工具全通；校验失败不执行 |
+| 贡献登记、替换与依赖校验 | 已实现 | 与上游框架六类贡献同面登记 |
+| 内置工具实现、模型提供方、模式装配 | 不在本仓 | 由主仓应用层以注入方式提供 |
 
 ## 依赖关系
 

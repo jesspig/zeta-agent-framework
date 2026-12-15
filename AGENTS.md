@@ -11,10 +11,11 @@
 
 ## 环境与命令
 
-- 语言与构建：C++20，CMake；preset 由 bootstrap 任务建立，建成后以 preset 名替换下方通用命令。
-- 配置：`cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug`
-- 构建：`cmake --build build`
-- 全量测试：`ctest --test-dir build --output-on-failure`
+- 语言与构建：C++20，CMake，preset 名为 `dev` / `release` / `asan`（Ninja + clang++）；下方为等价通用命令，preset 方式见 README。
+- 配置：`cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug`（或 `cmake --preset dev`）
+- 构建：`cmake --build build`（或 `cmake --build --preset dev`）
+- 全量测试：`ctest --test-dir build --output-on-failure`（preset 构建目录为 `build/dev` 等）
+- 公共头审计：ctest 中的 `public_header_audit` 扫描 `include/` 的产品概念词，命中即红灯。
 - 单个测试：`ctest --test-dir build -R <pattern> --output-on-failure`
 - 上游仓只经其安装产物以 find_package 消费（同级旁路构建目录）；不要从源码树直接包含上游的内部头。
 

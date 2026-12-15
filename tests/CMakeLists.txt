@@ -1,0 +1,29 @@
+set(ZETA_AGENT_FRAMEWORK_TESTS
+  test_echo_loop
+  test_inbox_cancel
+  test_session_restore
+  test_compression
+  test_tool_pipeline
+  test_contributions
+  test_events_decisions
+)
+
+# Under the sanitizer preset the test executables need the compiler
+# runtime directory on PATH (clang_rt.asan_dynamic on Windows).
+if(ZETA_AGENT_FRAMEWORK_SANITIZERS AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+  execute_process(COMMAND ${CMAKE_CXX_COMPILER} -print-resource-dir
+    OUTPUT_VARIABLE _zagent_resdir OUTPUT_STRIP_TRAILING_WHITESPACE)
+endif()
+
+foreach(test_name IN LISTS ZETA_AGENT_FRAMEWORK_TESTS)
+  add_executable(${test_name} ${test_name}.cpp)
+  target_link_libraries(${test_name} PRIVATE zeta_agent_framework)
+  target_include_directories(${test_name} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+  add_test(NAME ${test_name} COMMAND ${test_name})
+  set_tests_properties(${test_name} PROPERTIES TIMEOUT 120)
+  if(ZETA_AGENT_FRAMEWORK_SANITIZERS AND CMAKE_CXX_COMPILER_ID MATCHES "Clang"
+     AND EXISTS "${_zagent_resdir}/lib/windows")
+    set_tests_properties(${test_name} PROPERTIES
+      ENVIRONMENT_MODIFICATION "PATH=path_list_append:${_zagent_resdir}/lib/windows")
+  endif()
+endforeach()
