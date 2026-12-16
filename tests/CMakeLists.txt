@@ -36,3 +36,15 @@ foreach(test_name IN LISTS ZETA_AGENT_FRAMEWORK_TESTS)
       ENVIRONMENT_MODIFICATION "PATH=path_list_append:${_zagent_resdir}/lib/windows")
   endif()
 endforeach()
+
+add_test(NAME installed_consumer COMMAND ${CMAKE_COMMAND}
+  "-Dbuild=${CMAKE_BINARY_DIR}" "-Dconfig=$<CONFIG>"
+  "-Dgenerator=${CMAKE_GENERATOR}" "-Dplatform=${CMAKE_GENERATOR_PLATFORM}"
+  "-Dtoolset=${CMAKE_GENERATOR_TOOLSET}" "-Dcompiler=${CMAKE_CXX_COMPILER}"
+  "-Dsanitizers=${ZETA_AGENT_FRAMEWORK_SANITIZERS}"
+  -P "${CMAKE_CURRENT_SOURCE_DIR}/consumer/verify.cmake")
+set_tests_properties(installed_consumer PROPERTIES TIMEOUT 180)
+if(EXISTS "${_zagent_resdir}/lib/windows")
+  set_tests_properties(installed_consumer PROPERTIES
+    ENVIRONMENT_MODIFICATION "PATH=path_list_append:${_zagent_resdir}/lib/windows")
+endif()
