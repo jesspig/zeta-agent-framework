@@ -8,6 +8,7 @@ set(ZETA_AGENT_FRAMEWORK_TESTS
   test_tool_stages
   test_contributions
   test_plugins
+  test_plugin_process
   test_events_decisions
   test_runtime_loop
   test_runtime_decision

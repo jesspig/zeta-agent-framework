@@ -32,6 +32,7 @@ add_library(zeta_agent_framework
   src/events.cpp
   src/inbox.cpp
   src/isolated_plugin.cpp
+  src/plugin_process.cpp
   src/plugins.cpp
   src/hooks.cpp
 )

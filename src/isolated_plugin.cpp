@@ -220,7 +220,8 @@ struct IsolatedPlugin::State {
       check();
     check();
     auto raw = result.get();
-    if (raw.size() > limits.max_output_bytes)
+    if (raw == "PLUGIN_WORKER_EXITED") throw PluginEvaluationError(raw);
+    if (raw == "PLUGIN_OUTPUT_LIMIT" || raw.size() > limits.max_output_bytes)
       throw PluginEvaluationError("PLUGIN_OUTPUT_LIMIT", "output-limit");
     auto parsed = runtime::parse_json(raw);
     if (!parsed.ok() ||
@@ -297,7 +298,8 @@ IsolatedPlugin evaluate_plugin_source(const PluginSource& source,
   state->trusted = source.trusted;
   state->grace = opts.terminate_grace_ms;
   state->gate = opts.invocation_gate;
-  state->worker = opts.launch({filtered(opts.env), l.max_old_space_mb});
+  state->worker = opts.launch({filtered(opts.env), l.max_old_space_mb,
+                               l.max_output_bytes, source.trusted});
   if (!state->worker.send || !state->worker.stop)
     throw PluginEvaluationError("PLUGIN_WORKER_INVALID");
   auto limits =
@@ -332,12 +334,15 @@ IsolatedPlugin evaluate_plugin_source(const PluginSource& source,
   p.meta.capabilities = source.capabilities;
   out.install_registered = flag(msg, "installRegistered");
   state->report.digest_verified = true;
+  if (state->worker.child_process)
+    state->report.top_level_execution = "child-process";
   auto describe = [&](std::string kind, std::string name, std::string event,
                       std::string id) {
     bool executable = kind != "section" && kind != "service";
     bool allowed = executable && source.trusted;
     state->report.capabilities.push_back(
-        {kind, name, event, id, allowed ? "child-vm-ipc" : "host-data",
+        {kind, name, event, id,
+         allowed ? (state->worker.child_process ? "child-process-ipc" : "child-vm-ipc") : "host-data",
          allowed      ? "TRUSTED_IPC_PROXY"
          : executable ? "UNTRUSTED_HOST_EXECUTION_BLOCKED"
                       : "DATA_ONLY_CONTRIBUTION",
