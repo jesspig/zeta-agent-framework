@@ -154,13 +154,17 @@ std::optional<InboundMessage> pending_from_value(const Value& value) {
 }  // namespace
 
 framework::Value Session::snapshot_body() const {
-  std::vector<Message> messages;
+  SessionSnapshot surface;
   SessionStats counters;
   {
     std::lock_guard<std::mutex> lock(mu_);
-    messages = history_;
+    surface = surface_.snapshot();
     counters = stats_;
   }
+  auto messages = project_surface_entries(
+      surface.entries, options_.compaction
+                           ? options_.compaction->max_output_bytes
+                           : ByteLimit{});
   std::vector<Value> message_values;
   message_values.reserve(messages.size());
   for (const auto& message : messages) {
@@ -175,6 +179,7 @@ framework::Value Session::snapshot_body() const {
       {"version", Value::i64(kSessionSchemaVersion)},
       {"id", Value::string(id_)},
       {"messages", Value::array(std::move(message_values))},
+      {"surface", surface.to_value()},
       {"pending", Value::array(std::move(pending_values))},
       {"policy",
        Value::object({
@@ -283,7 +288,13 @@ SessionResult Session::restore_from_body(const framework::Value& body,
   std::unique_ptr<Session> session = std::move(*created.value);
   {
     std::lock_guard<std::mutex> lock(session->mu_);
-    session->history_ = messages;
+    if (auto surface = body.find("surface")) {
+      auto restored = session->surface_.restore(*surface);
+      if (!restored.ok()) return restore_failure(restored.error.message);
+    } else {
+      for (auto& message : messages)
+        session->surface_.append(std::move(message));
+    }
     session->stats_ = counters;
   }
   for (auto& item : pending) {

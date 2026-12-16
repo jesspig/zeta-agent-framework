@@ -1,6 +1,7 @@
 #include "zeta/agent_framework/agent.hpp"
 
 #include <algorithm>
+#include "zeta/runtime/json.hpp"
 
 namespace zeta::agent_framework {
 namespace {
@@ -127,6 +128,12 @@ AgentResult<std::unique_ptr<Session>> Session::create(std::string id,
     return AgentResult<std::unique_ptr<Session>>::failure(
         kAgentStateError, "a model implementation is required");
   }
+  if (options.compaction &&
+      (!check_budget(options.compaction->budget, 0).ok() ||
+       !options.compaction->workspace)) {
+    return AgentResult<std::unique_ptr<Session>>::failure(
+        kAgentStateError, "invalid compaction budget or workspace");
+  }
   auto session = std::unique_ptr<Session>(
       new Session(std::move(id), options, std::move(deps)));
   return AgentResult<std::unique_ptr<Session>>::success(std::move(session));
@@ -200,7 +207,7 @@ RunResult Session::run_until_idle(const CancellationToken& token) {
       message.content = item->text;
       message.pinned = item->pinned;
       std::lock_guard<std::mutex> lock(mu_);
-      history_.push_back(std::move(message));
+      surface_.append(std::move(message));
     } else {
       record_decision(item->decision, "");
     }
@@ -221,11 +228,7 @@ RunResult Session::run_until_idle(const CancellationToken& token) {
         }
         emit(event);
       }
-      ModelContext context;
-      {
-        std::lock_guard<std::mutex> lock(mu_);
-        context.messages = history_;
-      }
+      ModelContext context{history()};
       ModelResult result;
       try {
         result = model_->next_turn(context, token);
@@ -247,13 +250,22 @@ RunResult Session::run_until_idle(const CancellationToken& token) {
         std::lock_guard<std::mutex> lock(mu_);
         ++stats_.turns;
       }
-      if (!turn.text.empty()) {
+      if (!turn.text.empty() ||
+          (options_.compaction && !turn.tool_calls.empty())) {
         Message message;
         message.role = Role::Assistant;
         message.content = turn.text;
+        if (options_.compaction) {
+          for (const auto& call : turn.tool_calls) {
+            auto args = runtime::serialize_json(call.arguments);
+            if (!args.ok())
+              return finish_failed(state_error("invalid tool arguments"));
+            message.tool_calls.push_back({call.id, call.name, *args.text});
+          }
+        }
         {
           std::lock_guard<std::mutex> lock(mu_);
-          history_.push_back(message);
+          surface_.append(std::move(message));
         }
         AgentEvent event;
         event.kind = EventKind::AssistantText;
@@ -272,12 +284,26 @@ RunResult Session::run_until_idle(const CancellationToken& token) {
         stop = execute_tool_call(call, token);
         if (stop) return finish_cancelled();
       }
-      compress_if_needed();
+      if (!options_.compaction) compress_if_needed();
     }
-    compress_if_needed();
+    if (!options_.compaction) compress_if_needed();
   }
 
   out.status = did_work ? RunStatus::Finished : RunStatus::Idle;
+  if (did_work && options_.compaction) {
+    auto result =
+        CompactionListener(*options_.compaction).on_agent_end(surface_, token);
+    if (!result.ok()) {
+      if (result.error.code == "COMPACTION_INTERRUPTED")
+        return finish_cancelled();
+      return finish_failed(result.error);
+    }
+    if (*result.value) {
+      std::lock_guard lock(mu_);
+      ++stats_.compressions;
+      stats_.dropped_messages += *result.value;
+    }
+  }
   if (did_work) {
     AgentEvent event;
     event.kind = EventKind::RunFinished;
@@ -294,15 +320,19 @@ bool Session::compress_if_needed() { return compress_round(false) > 0; }
 
 std::size_t Session::compress_round(bool force) {
   const CompressionPolicy& policy = options_.compression;
+  if (!force && !policy.max_messages && !policy.max_chars) return 0;
   std::size_t dropped_count = 0;
   std::string summary_text;
   {
     std::lock_guard<std::mutex> lock(mu_);
-    const std::size_t total = history_.size();
+    std::lock_guard surface_lock(surface_.mutex_);
+    auto& entries = surface_.state_.entries;
+    auto history = project_surface_entries(entries);
+    const std::size_t total = history.size();
     if (total == 0) return 0;
     if (!force) {
       std::size_t chars = 0;
-      for (const auto& message : history_) chars += message.content.size();
+      for (const auto& message : history) chars += message.content.size();
       const bool over_messages =
           policy.max_messages > 0 && total > policy.max_messages;
       const bool over_chars = policy.max_chars > 0 && chars > policy.max_chars;
@@ -311,29 +341,29 @@ std::size_t Session::compress_round(bool force) {
     const std::size_t keep = std::min(policy.keep_recent, total);
     const std::size_t head_end = total - keep;
     std::vector<Message> dropped;
-    std::vector<Message> retained;
+    SurfaceEntries retained;
     for (std::size_t i = 0; i < head_end; ++i) {
-      const Message& message = history_[i];
+      const Message& message = history[i];
       if (message.pinned || message.summary) {
-        retained.push_back(message);
+        retained.push_back(entries[i]);
       } else {
         dropped.push_back(message);
       }
     }
     for (std::size_t i = head_end; i < total; ++i) {
-      retained.push_back(history_[i]);
+      retained.push_back(entries[i]);
     }
     if (dropped.empty()) return 0;
     if (policy.summarizer) {
       try {
         summary_text = policy.summarizer(dropped);
       } catch (...) {
-        summary_text = "";
+        return 0;
       }
     } else {
       summary_text = default_summary_text(dropped);
     }
-    std::vector<Message> next;
+    SurfaceEntries next;
     if (!summary_text.empty()) {
       Message summary;
       summary.role = Role::System;
@@ -344,7 +374,8 @@ std::size_t Session::compress_round(bool force) {
     }
     next.insert(next.end(), retained.begin(), retained.end());
     dropped_count = dropped.size();
-    history_ = std::move(next);
+    entries = std::move(next);
+    surface_.reset_identities_locked();
     ++stats_.compressions;
     stats_.dropped_messages += dropped_count;
   }
@@ -359,7 +390,9 @@ std::size_t Session::compress_round(bool force) {
 
 std::vector<Message> Session::history() const {
   std::lock_guard<std::mutex> lock(mu_);
-  return history_;
+  return surface_.project(options_.compaction
+                              ? options_.compaction->max_output_bytes
+                              : ByteLimit{});
 }
 
 std::size_t Session::pending_count() const { return inbox_.size(); }
@@ -411,7 +444,7 @@ void Session::record_decision(const Decision& decision,
   message.tool_call_id = call_id;
   {
     std::lock_guard<std::mutex> lock(mu_);
-    history_.push_back(message);
+    surface_.append(std::move(message));
   }
   AgentEvent event;
   event.kind = EventKind::DecisionRecorded;
@@ -440,9 +473,10 @@ bool Session::execute_tool_call(const ToolCallRequest& call,
                   : result.error_code + ": " + result.error_message;
     message.tool_call_id = call.id;
     message.tool_name = call.name;
+    message.is_error = !result.ok;
     {
       std::lock_guard<std::mutex> lock(mu_);
-      history_.push_back(message);
+      surface_.append(std::move(message));
     }
     AgentEvent event;
     event.session_id = id_;
