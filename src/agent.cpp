@@ -1,6 +1,7 @@
 #include "zeta/agent_framework/agent.hpp"
 
 #include <algorithm>
+#include "zeta/agent_framework/loop.hpp"
 #include "zeta/runtime/json.hpp"
 
 namespace zeta::agent_framework {
@@ -110,12 +111,11 @@ std::vector<InboundMessage> Inbox::snapshot_items() const {
 
 Session::Session(std::string id, SessionOptions options, SessionDeps deps)
     : id_(std::move(id)),
-      options_(options),
-      model_(std::move(deps.model)),
-      tools_(deps.tools ? std::move(deps.tools)
-                         : std::make_shared<ToolRegistry>()),
-      decision_(std::move(deps.decision)),
-      inbox_(options.inbox_capacity) {}
+      options_(std::move(options)),
+      deps_(std::move(deps)),
+      inbox_(options_.inbox_capacity) {
+  if (!deps_.tools) deps_.tools = std::make_shared<ToolRegistry>();
+}
 
 AgentResult<std::unique_ptr<Session>> Session::create(std::string id,
                                                       SessionOptions options,
@@ -166,7 +166,368 @@ AgentStatus Session::submit_decision(Decision decision) {
   return AgentStatus::success();
 }
 
+namespace rt = runtime;
+
+namespace {
+rt::AgentMessage to_runtime(const Message& message) {
+  rt::AgentMessage out;
+  out.role = message.role;
+  out.content =
+      message.structured_content.value_or(Value::string(message.content));
+  out.tool_call_id = message.tool_call_id;
+  out.tool_name = message.tool_name;
+  for (const auto& c : message.tool_calls)
+    out.tool_calls.push_back({c.id, c.name, c.arguments});
+  return out;
+}
+
+rt::ToolResult tool_result(const NormalizedToolResult& result) {
+  rt::ToolResult out;
+  out.call_id = result.call_id;
+  out.tool = result.tool;
+  out.args = result.args;
+  out.duration_ms = result.duration_ms;
+  out.terminate = result.terminate;
+  out.is_error = !result.ok;
+  auto& message = out.message;
+  message.role = Role::Tool;
+  message.tool_call_id = result.call_id;
+  message.tool_name = result.tool;
+  if (result.ok) {
+    message.content = result.truncated || result.output.is_string() ||
+                              result.output.is_bytes()
+                          ? Value::string(result.content)
+                          : result.output;
+  } else {
+    std::string reason = result.error_message;
+    if (result.error_code == "TOOL_NOT_FOUND")
+      reason = "unknown tool: " + result.tool + " (TOOL_NOT_FOUND)";
+    if (reason.empty()) reason = "tool failed";
+    const auto& code = result.error_code;
+    if (!code.empty() && code != kToolError &&
+        reason.find(code) == std::string::npos)
+      reason = code + ": " + reason;
+    message.content = Value::string(std::string(kToolError) + ": " + reason);
+  }
+  return out;
+}
+}  // namespace
+
+struct Session::Bridge {
+  Session& session;
+  const CancellationToken& token;
+  RunResult& run;
+  rt::Inbox inbox;
+  rt::EventStream events;
+  std::map<std::string, ToolStage> errors;
+  bool finished = false;
+  std::size_t turns = 0;
+
+  Bridge(Session& owner, const CancellationToken& signal, RunResult& result)
+      : session(owner), token(signal), run(result) {
+    rt::AgentState state;
+    for (const auto& message : session.history())
+      state.messages.push_back(to_runtime(message));
+    events.reset(std::move(state));
+  }
+
+  Value approve(const Value& input) {
+    auto deny = [](std::string reason) {
+      return Value::object({{"block", Value::boolean(true)},
+                            {"reason", Value::string(std::move(reason))}});
+    };
+    if (token.cancelled()) return deny("cancelled");
+    const auto& name = *input.find("tool")->as_string();
+    auto descriptor = session.deps_.tools->find_tool(name);
+    if (!descriptor) return deny("unknown tool: " + name);
+    if (!descriptor->requires_approval) return {};
+    ToolCallRequest call{*input.find("call")->find("id")->as_string(), name,
+                         *input.find("args")};
+    Decision decision;
+    try {
+      decision =
+          session.deps_.decision
+              ? session.deps_.decision(call, *descriptor)
+              : Decision::reject(
+                    "approval required but no decision source configured");
+    } catch (const std::exception& e) {
+      decision =
+          Decision::reject(std::string("decision source threw: ") + e.what());
+    } catch (...) {
+      decision = Decision::reject("decision source threw");
+    }
+    session.record_decision(decision, call.id);
+    if (token.cancelled()) return deny("cancelled");
+    if (decision.kind == Decision::Kind::Approved) return {};
+    if (decision.kind == Decision::Kind::Modified &&
+        decision.modified_arguments.is_object())
+      return Value::object({{"args", decision.modified_arguments}});
+    return deny("rejected by decision: " + decision.reason);
+  }
+
+  rt::ToolResults execute(const rt::Calls& calls,
+                          const rt::CompletionSink& sink) {
+    if (token.cancelled()) return {};
+    errors.clear();
+    auto batch = session.deps_.batch;
+    std::map<std::string, const ToolCallRequest*> by_id;
+    for (const auto& call : calls) by_id.emplace(call.id, &call);
+    // Approval sees the effective arguments and cannot be undone by a later
+    // hook.
+    batch.before_tool_call.emplace_back(
+        [&](const Value& input, const CancellationToken&) {
+          return approve(input);
+        });
+    std::mutex dispatch;
+    batch.on_update = [&](const ToolUpdate& update) {
+      if (token.cancelled()) return;
+      {
+        std::lock_guard lock(dispatch);
+        rt::Event event{rt::EventType::ToolExecutionUpdate};
+        event.tool_name = update.tool;
+        event.tool_call_id = update.call_id;
+        event.args = by_id.at(update.call_id)->arguments;
+        event.partial_result = update.partial_result;
+        events.emit(std::move(event), token).get();
+      }
+      if (session.deps_.batch.on_update) session.deps_.batch.on_update(update);
+    };
+    std::set<std::string> published;
+    auto complete = [&](const NormalizedToolResult& result) {
+      std::lock_guard lock(dispatch);
+      published.insert(result.call_id);
+      if (!result.ok) errors[result.call_id] = result.stage;
+      sink(tool_result(result));
+    };
+    batch.completion_sink = [&](const NormalizedToolResult& result) {
+      if (session.deps_.batch.completion_sink)
+        session.deps_.batch.completion_sink(result);
+      complete(result);
+    };
+    auto settled = session.deps_.tools->execute_batch(calls, token, batch);
+    rt::ToolResults ordered;
+    for (const auto& result : settled) {
+      // Publication failures are returned without a sink notification.
+      if (!published.contains(result.call_id)) complete(result);
+      ordered.push_back(tool_result(result));
+    }
+    if (token.cancelled()) return {};
+    return ordered;
+  }
+
+  void observe(const rt::Event& e, const InboundMessage& item) {
+    using enum rt::EventType;
+    AgentEvent event;
+    event.session_id = session.id_;
+    event.tool_call_id = e.tool_call_id;
+    event.tool_name = e.tool_name;
+    switch (e.type) {
+      case TurnStart:
+        if (turns >= session.options_.max_turns) {
+          run.error = state_error("max turns exceeded");
+          return;
+        }
+        event.kind = EventKind::TurnStarted;
+        event.count = session.stats().turns + 1;
+        break;
+      case ToolExecutionStart:
+        event.kind = EventKind::ToolCallRequested;
+        break;
+      case ToolExecutionEnd: {
+        if (token.cancelled()) return;
+        event.kind = !e.is_error ? EventKind::ToolResultNormalized
+                     : errors.at(e.tool_call_id) == ToolStage::Validation
+                         ? EventKind::ToolValidationFailed
+                         : EventKind::ToolExecutionFailed;
+        if (auto text = e.result.as_string())
+          event.text = *text;
+        else
+          event.text =
+              zeta::runtime::serialize_json(e.result).text.value_or("");
+        break;
+      }
+      case MessageEnd: {
+        const auto& m = e.message;
+        if (m.role == Role::Decision) {
+          session.record_decision(item.decision, "");
+          return;
+        }
+        Message message;
+        message.role = m.role;
+        message.pinned = m.role == Role::User && item.pinned;
+        message.tool_call_id = m.tool_call_id;
+        message.tool_name = m.tool_name;
+        message.is_error =
+            m.role == Role::Tool && errors.contains(m.tool_call_id);
+        if (auto text = m.content.as_string())
+          message.content = *text;
+        else {
+          auto json = zeta::runtime::serialize_json(m.content);
+          if (!json.ok()) throw state_error("invalid message content");
+          message.structured_content = m.content;
+          if (!m.content.is_null()) message.content = *json.text;
+        }
+        for (const auto& c : m.tool_calls)
+          message.tool_calls.push_back({c.id, c.name, c.arguments});
+        if (m.role == Role::Assistant && message.content.empty() &&
+            message.tool_calls.empty())
+          return;
+        event.text = message.content;
+        auto status = session.surface_.append(std::move(message));
+        if (!status.ok()) throw status.error;
+        if (m.role != Role::Assistant ||
+            (event.text.empty() && !session.options_.compaction))
+          return;
+        event.kind = EventKind::AssistantText;
+        break;
+      }
+      case AgentEnd: {
+        if (!session.options_.compaction || !run.error.ok() ||
+            token.cancelled() || session.pending_count())
+          return;
+        auto result = CompactionListener(*session.options_.compaction)
+                          .on_agent_end(session.surface_, token);
+        if (!result.ok()) {
+          run.error = result.error;
+        } else if (*result.value) {
+          std::lock_guard lock(session.mu_);
+          ++session.stats_.compressions;
+          session.stats_.dropped_messages += *result.value;
+        }
+        return;
+      }
+      case RunError:
+        run.error = e.error;
+        return;
+      case TurnEnd:
+        if (run.error.ok() && !token.cancelled() &&
+            !session.options_.compaction)
+          session.compress_if_needed();
+        return;
+      default:
+        return;
+    }
+    session.emit(std::move(event));
+  }
+
+  rt::AssistantResult stream(const rt::PartialSink& partial) {
+    rt::AssistantResult response;
+    response.message.role = Role::Assistant;
+    response.message.content = Value::string("");
+    if (token.cancelled()) {
+      response.stop_reason = rt::StopReason::Aborted;
+      return response;
+    }
+    ModelResult result;
+    try {
+      ModelContext context{session.history()};
+      context.on_partial = [&](std::string text) {
+        if (token.cancelled()) return;
+        rt::AgentMessage snapshot;
+        snapshot.role = Role::Assistant;
+        snapshot.content = Value::string(std::move(text));
+        partial(snapshot);
+      };
+      result = session.deps_.model->next_turn(context, token);
+    } catch (const std::exception& e) {
+      throw state_error(std::string("model threw: ") + e.what());
+    } catch (...) {
+      throw state_error("model threw an unknown exception");
+    }
+    if (!result.ok())
+      throw result.error.ok() ? state_error("model failed") : result.error;
+    ++turns;
+    ++run.turns;
+    {
+      std::lock_guard lock(session.mu_);
+      ++session.stats_.turns;
+    }
+    auto& turn = *result.turn;
+    finished = turn.finished && turn.tool_calls.empty();
+    response.message.content = Value::string(turn.text);
+    if (token.cancelled())
+      response.stop_reason = rt::StopReason::Aborted;
+    else {
+      std::set<std::string> ids;
+      for (auto& c : turn.tool_calls) {
+        if (c.id.empty()) c.id = "call-" + std::to_string(ids.size() + 1);
+        if (!ids.insert(c.id).second)
+          throw state_error("duplicate tool call id");
+        auto json = zeta::runtime::serialize_json(c.arguments);
+        if (!json.ok()) throw state_error("invalid tool arguments");
+        response.message.tool_calls.push_back({c.id, c.name, *json.text});
+      }
+      response.tool_calls = std::move(turn.tool_calls);
+    }
+    return response;
+  }
+
+  void drive(const InboundMessage& item) {
+    rt::AgentMessage input;
+    input.role =
+        item.kind == InboundMessage::Kind::Prompt ? Role::User : Role::Decision;
+    std::string text = item.text;
+    if (input.role == Role::Decision) {
+      text = decision_kind_name(item.decision.kind);
+      if (!item.decision.reason.empty()) text += ": " + item.decision.reason;
+    }
+    input.content = Value::string(std::move(text));
+    inbox.steer(std::move(input));
+    events.subscribe([&](const rt::Event& event, const CancellationToken&) {
+      observe(event, item);
+    });
+    if (session.deps_.on_event) {
+      events.subscribe([&](const rt::Event& event, const CancellationToken&) {
+        try {
+          session.deps_.on_event(event);
+        } catch (...) {
+          // Observers cannot interrupt the session.
+        }
+      });
+    }
+    events.emit({rt::EventType::AgentStart}, token).get();
+    rt::LoopRuntime loop{.inbox = inbox,
+                         .events = events,
+                         .signal = token,
+                         .prepare_next_turn = {},
+                         .poll_sources = {},
+                         .declare_tool_changes = {},
+                         .prepare_request = {},
+                         .stream_assistant = {},
+                         .execute_tool_calls = {},
+                         .tool_pipeline = {},
+                         .finish_turn = {},
+                         .decide = {},
+                         .decision = {},
+                         .waterfall = session.deps_.waterfall.get(),
+                         .poll_follow_up = {},
+                         .turn_budget = session.options_.max_turns,
+                         .on_step = {}};
+    loop.stream_assistant = [&](const auto&, const auto& partial, auto&) {
+      return stream(partial);
+    };
+    loop.tool_pipeline = [&](const auto& calls, auto&, const auto& sink) {
+      return execute(calls, sink);
+    };
+    loop.finish_turn = [&](const auto&, auto&) -> std::optional<rt::Action> {
+      if (token.cancelled() || !run.error.ok()) return rt::Action::End;
+      return {};
+    };
+    loop.decision = [&](const auto&, const auto&) {
+      return rt::Decision{finished ? rt::DecisionKind::Exit
+                                   : rt::DecisionKind::Reasoning};
+    };
+    rt::run_loop(loop);
+  }
+};
+
 RunResult Session::run_until_idle(const CancellationToken& token) {
+  if (running_.test_and_set())
+    return {RunStatus::Failed, state_error("session already running")};
+  struct Release {
+    std::atomic_flag& flag;
+    ~Release() { flag.clear(); }
+  } release{running_};
   RunResult out;
   auto finish_cancelled = [&]() {
     out.status = RunStatus::Cancelled;
@@ -201,109 +562,23 @@ RunResult Session::run_until_idle(const CancellationToken& token) {
     if (!item.has_value()) break;
     did_work = true;
 
-    if (item->kind == InboundMessage::Kind::Prompt) {
-      Message message;
-      message.role = Role::User;
-      message.content = item->text;
-      message.pinned = item->pinned;
-      std::lock_guard<std::mutex> lock(mu_);
-      surface_.append(std::move(message));
-    } else {
-      record_decision(item->decision, "");
+    try {
+      Bridge(*this, token, out).drive(*item);
+    } catch (const AgentError& error) {
+      out.error = error;
+    } catch (const std::exception& e) {
+      out.error = state_error(e.what());
+    } catch (...) {
+      out.error = state_error("session run failed");
     }
-
-    std::size_t turns_this_item = 0;
-    while (true) {
-      if (token.cancelled()) return finish_cancelled();
-      if (turns_this_item >= options_.max_turns) {
-        return finish_failed(state_error("max turns exceeded"));
-      }
-      {
-        AgentEvent event;
-        event.kind = EventKind::TurnStarted;
-        event.session_id = id_;
-        {
-          std::lock_guard<std::mutex> lock(mu_);
-          event.count = stats_.turns + 1;
-        }
-        emit(event);
-      }
-      ModelContext context{history()};
-      ModelResult result;
-      try {
-        result = model_->next_turn(context, token);
-      } catch (const std::exception& e) {
-        return finish_failed(
-            state_error(std::string("model threw: ") + e.what()));
-      } catch (...) {
-        return finish_failed(state_error("model threw an unknown exception"));
-      }
-      if (!result.ok()) {
-        return finish_failed(result.error.code.empty()
-                                 ? state_error("model failed")
-                                 : result.error);
-      }
-      ModelTurn turn = *result.turn;
-      ++turns_this_item;
-      ++out.turns;
-      {
-        std::lock_guard<std::mutex> lock(mu_);
-        ++stats_.turns;
-      }
-      if (!turn.text.empty() ||
-          (options_.compaction && !turn.tool_calls.empty())) {
-        Message message;
-        message.role = Role::Assistant;
-        message.content = turn.text;
-        if (options_.compaction) {
-          for (const auto& call : turn.tool_calls) {
-            auto args = runtime::serialize_json(call.arguments);
-            if (!args.ok())
-              return finish_failed(state_error("invalid tool arguments"));
-            message.tool_calls.push_back({call.id, call.name, *args.text});
-          }
-        }
-        {
-          std::lock_guard<std::mutex> lock(mu_);
-          surface_.append(std::move(message));
-        }
-        AgentEvent event;
-        event.kind = EventKind::AssistantText;
-        event.session_id = id_;
-        event.text = turn.text;
-        emit(event);
-      }
-      if (token.cancelled()) return finish_cancelled();
-      if (turn.tool_calls.empty()) {
-        if (turn.finished) break;
-        continue;
-      }
-      bool stop = false;
-      for (const auto& call : turn.tool_calls) {
-        if (token.cancelled()) return finish_cancelled();
-        stop = execute_tool_call(call, token);
-        if (stop) return finish_cancelled();
-      }
-      if (!options_.compaction) compress_if_needed();
-    }
-    if (!options_.compaction) compress_if_needed();
+    if (token.cancelled() || out.error.code == kAgentCancelledError ||
+        out.error.code == "COMPACTION_INTERRUPTED")
+      return finish_cancelled();
+    if (!out.error.ok()) return finish_failed(out.error);
   }
 
   out.status = did_work ? RunStatus::Finished : RunStatus::Idle;
-  if (did_work && options_.compaction) {
-    auto result =
-        CompactionListener(*options_.compaction).on_agent_end(surface_, token);
-    if (!result.ok()) {
-      if (result.error.code == "COMPACTION_INTERRUPTED")
-        return finish_cancelled();
-      return finish_failed(result.error);
-    }
-    if (*result.value) {
-      std::lock_guard lock(mu_);
-      ++stats_.compressions;
-      stats_.dropped_messages += *result.value;
-    }
-  }
+
   if (did_work) {
     AgentEvent event;
     event.kind = EventKind::RunFinished;
@@ -454,89 +729,5 @@ void Session::record_decision(const Decision& decision,
   emit(event);
 }
 
-bool Session::execute_tool_call(const ToolCallRequest& call,
-                                const CancellationToken& token) {
-  {
-    AgentEvent event;
-    event.kind = EventKind::ToolCallRequested;
-    event.session_id = id_;
-    event.tool_name = call.name;
-    event.tool_call_id = call.id;
-    emit(event);
-  }
-
-  auto append_tool_message = [&](const NormalizedToolResult& result) {
-    Message message;
-    message.role = Role::Tool;
-    message.content =
-        result.ok ? result.content
-                  : result.error_code + ": " + result.error_message;
-    message.tool_call_id = call.id;
-    message.tool_name = call.name;
-    message.is_error = !result.ok;
-    {
-      std::lock_guard<std::mutex> lock(mu_);
-      surface_.append(std::move(message));
-    }
-    AgentEvent event;
-    event.session_id = id_;
-    event.tool_name = call.name;
-    event.tool_call_id = call.id;
-    if (result.ok) {
-      event.kind = EventKind::ToolResultNormalized;
-      event.text = result.content;
-    } else {
-      event.kind = result.stage == ToolStage::Validation
-                       ? EventKind::ToolValidationFailed
-                       : EventKind::ToolExecutionFailed;
-      event.text = result.error_message;
-    }
-    emit(event);
-  };
-
-  Value arguments = call.arguments;
-  const auto descriptor = tools_->find_tool(call.name);
-  if (descriptor.has_value() && descriptor->requires_approval) {
-    if (token.cancelled()) return true;
-    Decision decision;
-    if (decision_) {
-      try {
-        decision = decision_(call, *descriptor);
-      } catch (const std::exception& e) {
-        decision = Decision::reject(std::string("decision source threw: ") +
-                                    e.what());
-      } catch (...) {
-        decision = Decision::reject("decision source threw");
-      }
-    } else {
-      decision = Decision::reject(
-          "approval required but no decision source configured");
-    }
-    record_decision(decision, call.id);
-    if (token.cancelled()) return true;
-    if (decision.kind == Decision::Kind::Rejected) {
-      auto refused = NormalizedToolResult::failure(
-          ToolStage::Validation,
-          "rejected by decision: " +
-              (decision.reason.empty() ? std::string("rejected")
-                                       : decision.reason));
-      append_tool_message(refused);
-      return token.cancelled();
-    }
-    if (decision.kind == Decision::Kind::Modified) {
-      arguments = decision.modified_arguments;
-    }
-  }
-
-  if (token.cancelled()) return true;
-  ToolCallRequest effective;
-  effective.id = call.id;
-  effective.name = call.name;
-  effective.arguments = arguments;
-  const NormalizedToolResult result = tools_->execute(effective, token);
-  if (token.cancelled()) return true;
-  append_tool_message(result);
-  return false;
-}
 
 }  // namespace zeta::agent_framework

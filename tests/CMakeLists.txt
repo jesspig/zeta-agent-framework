@@ -1,5 +1,6 @@
 set(ZETA_AGENT_FRAMEWORK_TESTS
   test_echo_loop
+  test_session_bridge
   test_inbox_cancel
   test_session_restore
   test_session_surface
