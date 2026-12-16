@@ -21,6 +21,9 @@ add_subdirectory(libs/zeta-framework)
 add_library(zeta_agent_framework
   src/agent.cpp
   src/session.cpp
+  src/session_surface.cpp
+  src/workspace.cpp
+  src/compaction.cpp
   src/tool_pipeline.cpp
   src/loop.cpp
   src/decision.cpp

@@ -2,6 +2,7 @@ set(ZETA_AGENT_FRAMEWORK_TESTS
   test_echo_loop
   test_inbox_cancel
   test_session_restore
+  test_session_surface
   test_compression
   test_tool_pipeline
   test_contributions
