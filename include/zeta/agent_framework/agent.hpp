@@ -103,6 +103,8 @@ struct ModelTurn {
 
 struct ModelContext {
   std::vector<Message> messages;
+  // Cumulative assistant text snapshots, valid during next_turn only.
+  std::function<void(std::string)> on_partial{};
 };
 
 struct ModelResult {
@@ -182,10 +184,18 @@ struct SessionOptions {
   std::optional<CompactionOptions> compaction;
 };
 
+namespace runtime {
+struct Event;
+class DecisionWaterfall;
+}
+
 struct SessionDeps {
   std::shared_ptr<IModel> model;
   std::shared_ptr<ToolRegistry> tools;  // null creates an empty registry
   DecisionFn decision;                  // may be empty (fail-closed)
+  BatchContext batch{};
+  std::function<void(const runtime::Event&)> on_event{};
+  std::shared_ptr<runtime::DecisionWaterfall> waterfall{};
 };
 
 struct SessionStats {
@@ -275,17 +285,14 @@ class Session {
 
   void emit(AgentEvent event) const;
   void record_decision(const Decision& decision, const std::string& call_id);
-  // Returns true when the run must stop as cancelled.
-  bool execute_tool_call(const ToolCallRequest& call,
-                         const CancellationToken& token);
+  struct Bridge;
+  std::atomic_flag running_ = ATOMIC_FLAG_INIT;
   bool compress_if_needed();
   std::size_t compress_round(bool force);
 
   std::string id_;
   SessionOptions options_;
-  std::shared_ptr<IModel> model_;
-  std::shared_ptr<ToolRegistry> tools_;
-  DecisionFn decision_;
+  SessionDeps deps_;
   Inbox inbox_;
   std::atomic<bool> closed_{false};
 
