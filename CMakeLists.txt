@@ -18,6 +18,10 @@ endif()
 set(ZETA_FRAMEWORK_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 add_subdirectory(libs/zeta-framework)
 
+if(MSVC)
+  add_compile_options($<$<COMPILE_LANGUAGE:CXX>:/utf-8>)
+endif()
+
 add_library(zeta_agent_framework
   src/agent.cpp
   src/session.cpp
@@ -42,6 +46,9 @@ target_include_directories(zeta_agent_framework PUBLIC
   $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
 )
 target_compile_features(zeta_agent_framework PUBLIC cxx_std_20)
+# Public framework headers contain UTF-8 literals, including in installed builds.
+target_compile_options(zeta_agent_framework INTERFACE
+  $<$<COMPILE_LANG_AND_ID:CXX,MSVC>:/utf-8>)
 set_target_properties(zeta_agent_framework PROPERTIES
   CXX_EXTENSIONS OFF POSITION_INDEPENDENT_CODE ON OUTPUT_NAME zeta_agent_framework)
 target_link_libraries(zeta_agent_framework PUBLIC zeta_framework::zeta_framework)

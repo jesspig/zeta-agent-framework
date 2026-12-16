@@ -1,5 +1,5 @@
+#include "zeta/agent_framework/agent_framework.hpp"
 #include "test_support.hpp"
-#include "zeta/agent_framework/loop.hpp"
 
 namespace rt = zeta::agent_framework::runtime;
 using zeta::agent_framework::Role;
