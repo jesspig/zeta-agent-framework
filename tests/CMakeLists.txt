@@ -4,6 +4,7 @@ set(ZETA_AGENT_FRAMEWORK_TESTS
   test_session_restore
   test_compression
   test_tool_pipeline
+  test_tool_stages
   test_contributions
   test_events_decisions
 )

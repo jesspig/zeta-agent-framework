@@ -21,6 +21,8 @@ add_subdirectory(libs/zeta-framework)
 add_library(zeta_agent_framework
   src/agent.cpp
   src/session.cpp
+  src/tool_batch.cpp
+  src/tool_leases.cpp
   src/tool_pipeline.cpp
 )
 add_library(zeta_agent_framework::zeta_agent_framework ALIAS zeta_agent_framework)
