@@ -22,6 +22,9 @@ add_library(zeta_agent_framework
   src/agent.cpp
   src/session.cpp
   src/tool_pipeline.cpp
+  src/isolated_plugin.cpp
+  src/plugins.cpp
+  src/hooks.cpp
 )
 add_library(zeta_agent_framework::zeta_agent_framework ALIAS zeta_agent_framework)
 target_include_directories(zeta_agent_framework PUBLIC
