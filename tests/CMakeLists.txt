@@ -6,6 +6,10 @@ set(ZETA_AGENT_FRAMEWORK_TESTS
   test_tool_pipeline
   test_contributions
   test_events_decisions
+  test_runtime_loop
+  test_runtime_decision
+  test_runtime_events
+  test_runtime_inbox
 )
 
 # Under the sanitizer preset the test executables need the compiler
