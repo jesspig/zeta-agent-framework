@@ -1,4 +1,5 @@
 #pragma once
+#include <filesystem>
 #include <zeta/agent_framework/plugins.hpp>
 namespace zeta::agent_framework {
 struct EvaluateLimits {
@@ -25,17 +26,23 @@ struct PluginSystemSandbox {
 PluginSystemSandbox plugin_system_sandbox(std::string platform = {});
 using WorkerReply = std::function<void(std::string)>;
 // Transport queues one JSON line without blocking and routes replies by request
-// id. The launcher is responsible for a separate process and its memory
-// ceiling.
+// id. Memory enforcement depends on the selected executable.
 struct PluginWorker {
   std::function<void(std::string, WorkerReply)> send;
   std::function<bool(size_t)> stop;
+  bool child_process = false;
 };
 using WorkerEnvironment = std::map<std::string, std::string>;
 struct WorkerConfig {
   WorkerEnvironment env;
   size_t max_old_space_mb;
+  size_t max_output_bytes = 1024 * 1024;
+  bool trusted = false;
 };
+// Explicit trusted executable, launched without a shell. The heap flag is a
+// request to the worker. This transport provides no system sandbox.
+std::function<PluginWorker(const WorkerConfig&)> plugin_process_launcher(
+    std::filesystem::path executable);
 struct InvocationRequest {
   std::string plugin, handler_id;
   Value event;
