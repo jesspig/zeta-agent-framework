@@ -198,6 +198,43 @@ void approval_and_cancel() {
   CHECK(session.history().back().content == "echo:later");
 }
 
+void plugin_manager_round() {
+  auto tools = std::make_shared<ToolRegistry>();
+  int executions = 0;
+  ToolDescriptor tool;
+  tool.name = "controlled";
+  tool.execute = [&](auto&, auto&) {
+    ++executions;
+    return Value::string("accepted");
+  };
+  CHECK(tools->register_tool(tool));
+  AgentPluginManager manager;
+  int checks_run = 0;
+  auto revoke = manager.add_hook("beforeToolCall",
+      [&](const Value&, const CancellationToken&) -> std::optional<Value> {
+        ++checks_run;
+        throw std::runtime_error("strict rejection");
+      });
+  auto model = std::make_shared<EchoModel>();
+  SessionDeps deps{model, tools, {}};
+  deps.batch.manager = [&](std::string phase, Value input, const CancellationToken& token) {
+    return manager.run(phase, std::move(input), token);
+  };
+  auto created = Session::create("strict-hook", {}, deps);
+  CHECK(created.ok());
+  if (!created.ok()) return;
+  auto& session = **created.value;
+  CHECK(session.submit_prompt("call:controlled:test"));
+  CHECK(session.run_until_idle({}).turns == 2);
+  CHECK(checks_run == 1 && executions == 0);
+  CHECK(model->seen.size() == 2 && !model->seen[1].empty() && model->seen[1].back().is_error);
+  revoke();
+  CHECK(session.submit_prompt("call:controlled:test"));
+  CHECK(session.run_until_idle({}).turns == 2);
+  CHECK(checks_run == 1 && executions == 1);
+  CHECK(model->seen.size() == 4 && !model->seen.back().empty() && !model->seen.back().back().is_error);
+}
+
 void manager_failures() {
   auto tools = std::make_shared<ToolRegistry>();
   int runs = 0;
@@ -244,5 +281,6 @@ int main() {
   compact_restore();
   approval_and_cancel();
   manager_failures();
+  plugin_manager_round();
   return ztest::finish("test_session_bridge");
 }

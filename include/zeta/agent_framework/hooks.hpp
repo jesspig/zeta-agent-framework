@@ -9,7 +9,7 @@
 #include <zeta/agent_framework/cancellation.hpp>
 #include <zeta/runtime/value.hpp>
 namespace zeta::agent_framework {
-using runtime::Value;
+using ::zeta::runtime::Value;
 using Disposer = std::function<void()>;
 using HookFn =
     std::function<std::optional<Value>(const Value&, const CancellationToken&)>;
