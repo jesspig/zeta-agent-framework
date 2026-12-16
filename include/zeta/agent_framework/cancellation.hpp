@@ -5,8 +5,10 @@
 
 #include <atomic>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
+#include <vector>
 
 namespace zeta::agent_framework {
 
@@ -21,14 +23,40 @@ inline constexpr const char* kAgentCancelledError = "E-AGENT-03";
 
 class CancellationToken {
  public:
-  CancellationToken() : flag_(std::make_shared<std::atomic<bool>>(false)) {}
+  CancellationToken() = default;
 
-  void cancel() const {
-    if (flag_) flag_->store(true, std::memory_order_relaxed);
+  CancellationToken child() const { return linked({*this}); }
+  static CancellationToken linked(std::vector<CancellationToken> parents) {
+    CancellationToken token;
+    token.state_->parents = std::move(parents);
+    return token;
+  }
+
+  void cancel(std::string reason = "ABORTED") const {
+    if (!state_) return;
+    std::lock_guard lock(state_->mu);
+    if (!state_->flag.exchange(true)) state_->reason = std::move(reason);
   }
 
   bool cancelled() const {
-    return flag_ && flag_->load(std::memory_order_relaxed);
+    if (!state_) return false;
+    if (!state_->flag.load()) {
+      std::lock_guard lock(state_->mu);
+      observe_parents();
+    }
+    return state_->flag.load();
+  }
+
+  std::string reason() const {
+    if (!cancelled()) return {};
+    std::lock_guard lock(state_->mu);
+    return state_->reason;
+  }
+
+  void detach_parents() const {
+    std::lock_guard lock(state_->mu);
+    observe_parents();
+    state_->parents.clear();
   }
 
   // Returns an error when cancelled, std::nullopt otherwise. Callers place
@@ -41,7 +69,22 @@ class CancellationToken {
   }
 
  private:
-  std::shared_ptr<std::atomic<bool>> flag_;
+  struct State {
+    std::atomic<bool> flag{false};
+    std::mutex mu;
+    std::string reason;
+    std::vector<CancellationToken> parents;
+  };
+  void observe_parents() const {
+    if (state_->flag.load()) return;
+    for (const auto& parent : state_->parents) {
+      if (!parent.cancelled()) continue;
+      state_->reason = parent.reason();
+      state_->flag.store(true);
+      break;
+    }
+  }
+  std::shared_ptr<State> state_ = std::make_shared<State>();
 };
 
 }  // namespace zeta::agent_framework

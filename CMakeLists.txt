@@ -24,6 +24,8 @@ add_library(zeta_agent_framework
   src/session_surface.cpp
   src/workspace.cpp
   src/compaction.cpp
+  src/tool_batch.cpp
+  src/tool_leases.cpp
   src/tool_pipeline.cpp
   src/loop.cpp
   src/decision.cpp
